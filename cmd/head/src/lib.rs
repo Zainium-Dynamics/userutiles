@@ -17,6 +17,7 @@ pub fn run() -> i32 {
     let mut quiet = false;
     let mut verbose = false;
     let mut all_but = false;
+    let mut zero = false;
     let mut files: Vec<String> = Vec::new();
 
     let args: Vec<String> = std::env::args()
@@ -38,6 +39,7 @@ pub fn run() -> i32 {
  -n, --lines=[-]NUM print the first NUM lines\n\
  -q, --quiet, --silent never print headers\n\
  -v, --verbose always print headers\n\
+ -z, --zero-terminated line delimiter is NUL, not newline\n\
  --help display this help and exit\n\
  --version output version information and exit\n"
                 );
@@ -49,6 +51,7 @@ pub fn run() -> i32 {
             }
             "-q" | "--quiet" | "--silent" => quiet = true,
             "-v" | "--verbose" => verbose = true,
+            "-z" | "--zero-terminated" => zero = true,
             "-n" | "--lines" => {
                 i += 1;
                 let Some(arg) = args.get(i) else {
@@ -133,6 +136,7 @@ pub fn run() -> i32 {
 
     let multi = files.len() > 1;
     let show_header = verbose || (multi && !quiet);
+    let delim = if zero { b'\0' } else { b'\n' };
     let mut status = 0;
     let mut out = io::stdout().lock();
 
@@ -144,11 +148,11 @@ pub fn run() -> i32 {
             let _ = writeln!(out, "==> {f} <==");
         }
         let r = if all_but {
-            head_all_but(f, bytes.is_some(), bytes.or(lines).unwrap_or(10), &mut out)
+            head_all_but(f, bytes.is_some(), bytes.or(lines).unwrap_or(10), delim, &mut out)
         } else if let Some(b) = bytes {
             head_bytes(f, b, &mut out)
         } else {
-            head_lines(f, lines.unwrap_or(10), &mut out)
+            head_lines(f, lines.unwrap_or(10), delim, &mut out)
         };
         if let Err(e) = r {
             if e.kind() == io::ErrorKind::BrokenPipe {
@@ -171,7 +175,7 @@ fn parse_count(s: &str) -> Result<u64, String> {
 }
 
 /// Everything of `path` (or stdin) but its last `n` bytes, or its last `n` lines.
-fn head_all_but(path: &str, by_bytes: bool, n: u64, out: &mut impl Write) -> io::Result<()> {
+fn head_all_but(path: &str, by_bytes: bool, n: u64, delim: u8, out: &mut impl Write) -> io::Result<()> {
     let mut data = Vec::new();
     if path == "-" {
         io::stdin().lock().read_to_end(&mut data)?;
@@ -185,10 +189,10 @@ fn head_all_but(path: &str, by_bytes: bool, n: u64, out: &mut impl Write) -> io:
         let mut ends: Vec<usize> = data
             .iter()
             .enumerate()
-            .filter(|(_, b)| **b == b'\n')
+            .filter(|(_, b)| **b == delim)
             .map(|(i, _)| i + 1)
             .collect();
-        if data.last().is_some_and(|b| *b != b'\n') {
+        if data.last().is_some_and(|b| *b != delim) {
             ends.push(data.len());
         }
         let keep = ends.len().saturating_sub(n);
@@ -199,7 +203,7 @@ fn head_all_but(path: &str, by_bytes: bool, n: u64, out: &mut impl Write) -> io:
 
 /// Copy the first `n` lines (including their terminators) of `path` (or
 /// stdin, for `-`) to `out`.
-fn head_lines(path: &str, n: u64, out: &mut impl Write) -> io::Result<()> {
+fn head_lines(path: &str, n: u64, delim: u8, out: &mut impl Write) -> io::Result<()> {
     let mut reader: Box<dyn BufRead> = if path == "-" {
         Box::new(BufReader::new(io::stdin()))
     } else {
@@ -209,7 +213,7 @@ fn head_lines(path: &str, n: u64, out: &mut impl Write) -> io::Result<()> {
     let mut buf = Vec::new();
     while count < n {
         buf.clear();
-        let read = reader.read_until(b'\n', &mut buf)?;
+        let read = reader.read_until(delim, &mut buf)?;
         if read == 0 {
             break;
         }
@@ -276,7 +280,7 @@ mod tests {
     fn head_lines_reads_first_n_lines() {
         let p = scratch_file("lines", "a\nb\nc\nd\n");
         let mut out = Vec::new();
-        head_lines(p.to_str().unwrap(), 2, &mut out).unwrap();
+        head_lines(p.to_str().unwrap(), 2, b'\n', &mut out).unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), "a\nb\n");
         let _ = std::fs::remove_file(p);
     }
@@ -285,7 +289,7 @@ mod tests {
     fn head_lines_n_larger_than_file_returns_all() {
         let p = scratch_file("lines_all", "a\nb\n");
         let mut out = Vec::new();
-        head_lines(p.to_str().unwrap(), 100, &mut out).unwrap();
+        head_lines(p.to_str().unwrap(), 100, b'\n', &mut out).unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), "a\nb\n");
         let _ = std::fs::remove_file(p);
     }
@@ -294,7 +298,7 @@ mod tests {
     fn head_lines_zero_returns_nothing() {
         let p = scratch_file("lines_zero", "a\nb\n");
         let mut out = Vec::new();
-        head_lines(p.to_str().unwrap(), 0, &mut out).unwrap();
+        head_lines(p.to_str().unwrap(), 0, b'\n', &mut out).unwrap();
         assert!(out.is_empty());
         let _ = std::fs::remove_file(p);
     }
@@ -303,7 +307,16 @@ mod tests {
     fn head_lines_missing_file_errors() {
         let missing = format!("/nonexistent_user_head_test_{}", std::process::id());
         let mut out = Vec::new();
-        assert!(head_lines(&missing, 1, &mut out).is_err());
+        assert!(head_lines(&missing, 1, b'\n', &mut out).is_err());
+    }
+
+    #[test]
+    fn head_lines_zero_terminated_uses_nul() {
+        let p = scratch_file("zt", "a\0b\0c\0");
+        let mut out = Vec::new();
+        head_lines(p.to_str().unwrap(), 2, b'\0', &mut out).unwrap();
+        assert_eq!(out, b"a\0b\0");
+        let _ = std::fs::remove_file(p);
     }
 
     #[test]
