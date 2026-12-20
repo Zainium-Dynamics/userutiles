@@ -19,6 +19,7 @@ pub fn run() -> i32 {
     let mut quiet = false;
     let mut verbose = false;
     let mut follow = false;
+    let mut zero = false;
     let mut files: Vec<String> = Vec::new();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -37,6 +38,7 @@ pub fn run() -> i32 {
             "-q" | "--quiet" | "--silent" => quiet = true,
             "-v" | "--verbose" => verbose = true,
             "-f" | "--follow" => follow = true,
+            "-z" | "--zero-terminated" => zero = true,
             "-n" | "--lines" => {
                 i += 1;
                 if i >= args.len() {
@@ -111,6 +113,7 @@ pub fn run() -> i32 {
 
     let multi = files.len() > 1;
     let show_header = verbose || (multi && !quiet);
+    let delim = if zero { b'\0' } else { b'\n' };
     let mut status = 0;
     let mut out = io::stdout().lock();
 
@@ -125,9 +128,9 @@ pub fn run() -> i32 {
             if from_start { skip_bytes(f, b, &mut out) } else { tail_bytes(f, b, &mut out) }
         } else {
             if from_start {
-                skip_lines(f, lines.unwrap_or(10), &mut out)
+                skip_lines(f, lines.unwrap_or(10), delim, &mut out)
             } else {
-                tail_lines(f, lines.unwrap_or(10), &mut out)
+                tail_lines(f, lines.unwrap_or(10), delim, &mut out)
             }
         };
         if let Err(e) = r {
@@ -159,6 +162,7 @@ fn print_help() {
  -f, --follow output appended data as the file grows\n\
  -q, --quiet, --silent never output headers\n\
  -v, --verbose always output headers\n\
+ -z, --zero-terminated line delimiter is NUL, not newline\n\
  --help display this help and exit\n\
  --version output version information and exit\n"
     );
@@ -172,18 +176,18 @@ fn parse_count(s: &str) -> Result<u64, std::num::ParseIntError> {
 }
 
 /// Print the last `n` lines of `path` (or stdin, for `-`) to `out`.
-fn tail_lines(path: &str, n: u64, out: &mut impl Write) -> io::Result<()> {
+fn tail_lines(path: &str, n: u64, delim: u8, out: &mut impl Write) -> io::Result<()> {
     if path == "-" {
         let stdin = io::stdin();
-        return tail_lines_from(stdin.lock(), n, out);
+        return tail_lines_from(stdin.lock(), n, delim, out);
     }
     let file = File::open(Path::new(path))?;
-    tail_lines_from(BufReader::new(file), n, out)
+    tail_lines_from(BufReader::new(file), n, delim, out)
 }
 
 /// Ring-buffer the last `n` newline-delimited records from `reader` and
 /// write them to `out`.
-fn tail_lines_from(mut reader: impl BufRead, n: u64, out: &mut impl Write) -> io::Result<()> {
+fn tail_lines_from(mut reader: impl BufRead, n: u64, delim: u8, out: &mut impl Write) -> io::Result<()> {
     if n == 0 {
         return Ok(());
     }
@@ -192,7 +196,7 @@ fn tail_lines_from(mut reader: impl BufRead, n: u64, out: &mut impl Write) -> io
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        let r = reader.read_until(b'\n', &mut buf)?;
+        let r = reader.read_until(delim, &mut buf)?;
         if r == 0 {
             break;
         }
@@ -216,11 +220,11 @@ fn open_input(path: &str) -> io::Result<Box<dyn BufRead>> {
 }
 
 /// `-n +N`: `path` from its line N on.
-fn skip_lines(path: &str, n: u64, out: &mut impl Write) -> io::Result<()> {
+fn skip_lines(path: &str, n: u64, delim: u8, out: &mut impl Write) -> io::Result<()> {
     let mut input = open_input(path)?;
     let mut line = Vec::new();
     let mut no = 0u64;
-    while input.read_until(b'\n', &mut line)? > 0 {
+    while input.read_until(delim, &mut line)? > 0 {
         no += 1;
         if no >= n.max(1) {
             out.write_all(&line)?;
@@ -304,7 +308,7 @@ mod tests {
     fn tail_lines_from_returns_last_n_lines() {
         let input = Cursor::new(b"one\ntwo\nthree\nfour\n".to_vec());
         let mut out = Vec::new();
-        tail_lines_from(input, 2, &mut out).unwrap();
+        tail_lines_from(input, 2, b'\n', &mut out).unwrap();
         assert_eq!(out, b"three\nfour\n");
     }
 
@@ -312,7 +316,7 @@ mod tests {
     fn tail_lines_from_n_larger_than_input_returns_all() {
         let input = Cursor::new(b"one\ntwo\n".to_vec());
         let mut out = Vec::new();
-        tail_lines_from(input, 100, &mut out).unwrap();
+        tail_lines_from(input, 100, b'\n', &mut out).unwrap();
         assert_eq!(out, b"one\ntwo\n");
     }
 
@@ -320,7 +324,7 @@ mod tests {
     fn tail_lines_from_zero_returns_nothing() {
         let input = Cursor::new(b"one\ntwo\n".to_vec());
         let mut out = Vec::new();
-        tail_lines_from(input, 0, &mut out).unwrap();
+        tail_lines_from(input, 0, b'\n', &mut out).unwrap();
         assert!(out.is_empty());
     }
 
@@ -342,9 +346,17 @@ mod tests {
     }
 
     #[test]
+    fn tail_lines_from_zero_terminated_uses_nul() {
+        let input = Cursor::new(b"a\0b\0c\0".to_vec());
+        let mut out = Vec::new();
+        tail_lines_from(input, 2, b'\0', &mut out).unwrap();
+        assert_eq!(out, b"b\0c\0");
+    }
+
+    #[test]
     fn tail_lines_missing_file_errors() {
         let missing = format!("/nonexistent_user_tail_test_lines_{}", std::process::id());
         let mut out = Vec::new();
-        assert!(tail_lines(&missing, 4, &mut out).is_err());
+        assert!(tail_lines(&missing, 4, b'\n', &mut out).is_err());
     }
 }
