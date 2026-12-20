@@ -5,11 +5,12 @@ use std::io::{self, BufRead, BufReader, Write};
 pub fn run() -> i32 {
     let mut tabstop = 8usize;
     let mut all = false;
+    let mut first_only = false;
     let mut files: Vec<String> = Vec::new();
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
             "-h" | "--help" => {
-                print!("Usage: unexpand [OPTION]... [FILE]...\nConvert blanks in each FILE to tabs.\n -a, --all convert all blanks\n -t, --tabs=N tab stops every N (default 8)\n");
+                print!("Usage: unexpand [OPTION]... [FILE]...\nConvert blanks in each FILE to tabs.\n -a, --all convert all blanks\n --first-only convert only leading sequences of blanks (overrides -a)\n -t, --tabs=N tab stops every N (default 8)\n");
                 return 0;
             }
             "--version" => {
@@ -17,6 +18,7 @@ pub fn run() -> i32 {
                 return 0;
             }
             "-a" | "--all" => all = true,
+            "--first-only" => first_only = true,
             s if s.starts_with("-t") => {
                 tabstop = s
                     .trim_start_matches("-t")
@@ -32,6 +34,8 @@ pub fn run() -> i32 {
             other => files.push(other.to_string()),
         }
     }
+    // --first-only forces leading-only conversion even when -a was given
+    let all = all && !first_only;
     if files.is_empty() {
         files.push("-".into());
     }
@@ -53,15 +57,21 @@ pub fn run() -> i32 {
             let converted = if all {
                 spaces_to_tabs(&line, tabstop)
             } else {
-                let n = line.chars().take_while(|c| *c == ' ').count();
-                let tabs = n / tabstop;
-                let rem = n % tabstop;
-                format!("{}{}{}", "\t".repeat(tabs), " ".repeat(rem), &line[n..])
+                leading_to_tabs(&line, tabstop)
             };
             let _ = writeln!(out, "{converted}");
         }
     }
     0
+}
+
+/// Convert only the leading run of spaces to tabs (GNU unexpand's default,
+/// and what `--first-only` forces even when `-a` is also given).
+fn leading_to_tabs(line: &str, tabstop: usize) -> String {
+    let n = line.chars().take_while(|c| *c == ' ').count();
+    let tabs = n / tabstop;
+    let rem = n % tabstop;
+    format!("{}{}{}", "\t".repeat(tabs), " ".repeat(rem), &line[n..])
 }
 
 fn spaces_to_tabs(line: &str, tabstop: usize) -> String {
@@ -89,4 +99,19 @@ fn spaces_to_tabs(line: &str, tabstop: usize) -> String {
     }
     out.push_str(&" ".repeat(space_run));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leading_only_converts_just_the_indent() {
+        assert_eq!(leading_to_tabs("        x    y", 8), "\tx    y");
+    }
+
+    #[test]
+    fn all_converts_interior_blanks_too() {
+        assert_eq!(spaces_to_tabs("        x       y", 8), "\tx\ty");
+    }
 }
