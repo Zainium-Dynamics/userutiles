@@ -12,19 +12,21 @@ use usercore::Ui;
 pub fn run() -> i32 {
     let ui = Ui::new("expand");
     let mut tabstop = 8usize;
+    let mut initial = false;
     let mut files: Vec<String> = Vec::new();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
-                print!("Usage: expand [OPTION]... [FILE]...\nConvert tabs in each FILE to spaces.\n -t, --tabs=N have tabs N characters apart (default 8)\n");
+                print!("Usage: expand [OPTION]... [FILE]...\nConvert tabs in each FILE to spaces.\n -i, --initial do not convert tabs after non blanks\n -t, --tabs=N have tabs N characters apart (default 8)\n");
                 return 0;
             }
             "--version" => {
                 println!("expand (user_utils) 0.1.0");
                 return 0;
             }
+            "-i" | "--initial" => initial = true,
             "-t" | "--tabs" => {
                 i += 1;
                 match args.get(i).and_then(|s| s.parse::<usize>().ok()) {
@@ -74,7 +76,7 @@ pub fn run() -> i32 {
                     return 1;
                 }
             };
-            if let Err(e) = writeln!(out, "{}", expand_line(&line, tabstop)) {
+            if let Err(e) = writeln!(out, "{}", expand_line(&line, tabstop, initial)) {
                 if e.kind() != io::ErrorKind::BrokenPipe {
                     ui.err(&format!("{e}"));
                     return 1;
@@ -89,15 +91,25 @@ pub fn run() -> i32 {
 /// Expand tab characters in `line` to spaces, so the next non-tab column
 /// lands on a multiple of `tabstop` (matching GNU `expand`'s single
 /// fixed-tabstop behavior). `tabstop` must be at least 1.
-fn expand_line(line: &str, tabstop: usize) -> String {
+fn expand_line(line: &str, tabstop: usize, initial: bool) -> String {
     let mut result = String::with_capacity(line.len());
     let mut col = 0usize;
+    let mut seen_nonblank = false;
     for ch in line.chars() {
         if ch == '\t' {
-            let spaces = tabstop - (col % tabstop);
-            result.extend(std::iter::repeat(' ').take(spaces));
-            col += spaces;
+            if initial && seen_nonblank {
+                // past the leading whitespace: leave the tab as-is
+                result.push('\t');
+                col += tabstop - (col % tabstop);
+            } else {
+                let spaces = tabstop - (col % tabstop);
+                result.extend(std::iter::repeat(' ').take(spaces));
+                col += spaces;
+            }
         } else {
+            if ch != ' ' {
+                seen_nonblank = true;
+            }
             result.push(ch);
             col += 1;
         }
@@ -111,31 +123,37 @@ mod tests {
 
     #[test]
     fn expand_line_no_tabs_unchanged() {
-        assert_eq!(expand_line("hello", 8), "hello");
+        assert_eq!(expand_line("hello", 8, false), "hello");
     }
 
     #[test]
     fn expand_line_single_tab_at_start() {
-        assert_eq!(expand_line("\tx", 8), "        x");
+        assert_eq!(expand_line("\tx", 8, false), "        x");
     }
 
     #[test]
     fn expand_line_tab_after_partial_column() {
-        assert_eq!(expand_line("ab\tc", 4), "ab  c");
+        assert_eq!(expand_line("ab\tc", 4, false), "ab  c");
     }
 
     #[test]
     fn expand_line_multiple_tabs() {
-        assert_eq!(expand_line("\t\t", 4), "        ");
+        assert_eq!(expand_line("\t\t", 4, false), "        ");
     }
 
     #[test]
     fn expand_line_custom_tabstop_of_one() {
-        assert_eq!(expand_line("a\tb", 1), "a b");
+        assert_eq!(expand_line("a\tb", 1, false), "a b");
     }
 
     #[test]
     fn expand_line_empty_input() {
-        assert_eq!(expand_line("", 8), "");
+        assert_eq!(expand_line("", 8, false), "");
+    }
+
+    #[test]
+    fn expand_line_initial_only_leading_tabs() {
+        assert_eq!(expand_line("\tx\ty", 8, true), "        x\ty");
+        assert_eq!(expand_line("\tx\ty", 8, false), "        x       y");
     }
 }
