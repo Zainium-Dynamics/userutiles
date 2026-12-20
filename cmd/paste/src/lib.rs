@@ -15,6 +15,7 @@ use usercore::Ui;
 pub fn run() -> i32 {
     let ui = Ui::new("paste");
     let mut serial = false;
+    let mut zero = false;
     let mut delim = vec![b'\t'];
     let mut files: Vec<String> = Vec::new();
 
@@ -28,6 +29,7 @@ pub fn run() -> i32 {
  Write lines consisting of the sequentially corresponding lines from each FILE.\n\n\
  -d, --delimiters=LIST reuse characters from LIST instead of TABs\n\
  -s, --serial paste one file at a time instead of in parallel\n\
+ -z, --zero-terminated line delimiter is NUL, not newline\n\
  --help display this help and exit\n\
  --version output version information and exit\n"
                 );
@@ -38,6 +40,7 @@ pub fn run() -> i32 {
                 return 0;
             }
             "-s" | "--serial" => serial = true,
+            "-z" | "--zero-terminated" => zero = true,
             "-d" | "--delimiters" => {
                 i += 1;
                 if i >= args.len() {
@@ -64,13 +67,14 @@ pub fn run() -> i32 {
         delim.push(b'\t');
     }
 
+    let eol = if zero { 0u8 } else { b'\n' };
     let mut out = io::stdout().lock();
     let result = if serial {
         files
             .iter()
-            .try_for_each(|f| paste_serial(f, &delim, &mut out).map_err(|e| (f.clone(), e)))
+            .try_for_each(|f| paste_serial(f, &delim, eol, &mut out).map_err(|e| (f.clone(), e)))
     } else {
-        paste_parallel(&files, &delim, &mut out).map_err(|e| (String::new(), e))
+        paste_parallel(&files, &delim, eol, &mut out).map_err(|e| (String::new(), e))
     };
     if let Err((f, e)) = result {
         if e.kind() == io::ErrorKind::BrokenPipe {
@@ -122,20 +126,30 @@ fn open_reader(path: &str) -> io::Result<Box<dyn BufRead>> {
 
 /// Write all of `path`'s lines joined onto a single output line, separated
 /// by (cycled) `delim` bytes, matching `paste -s` for one file.
-fn paste_serial(path: &str, delim: &[u8], out: &mut impl Write) -> io::Result<()> {
-    let reader = open_reader(path)?;
+fn paste_serial(path: &str, delim: &[u8], eol: u8, out: &mut impl Write) -> io::Result<()> {
+    let mut reader = open_reader(path)?;
     let mut first = true;
     let mut di = 0;
-    for line in reader.lines() {
-        let line = line?;
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        if reader.read_until(eol, &mut buf)? == 0 {
+            break;
+        }
+        if buf.last() == Some(&eol) {
+            buf.pop();
+            if eol == b'\n' && buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+        }
         if !first {
             out.write_all(&[delim[di % delim.len()]])?;
             di += 1;
         }
-        out.write_all(line.as_bytes())?;
+        out.write_all(&buf)?;
         first = false;
     }
-    out.write_all(b"\n")?;
+    out.write_all(&[eol])?;
     out.flush()
 }
 
@@ -144,7 +158,7 @@ fn paste_serial(path: &str, delim: &[u8], out: &mut impl Write) -> io::Result<()
 /// (cycled) `delim` bytes. Files that run out of lines contribute an empty
 /// field for the remaining rows; iteration stops once every file is
 /// exhausted.
-fn paste_parallel(files: &[String], delim: &[u8], out: &mut impl Write) -> io::Result<()> {
+fn paste_parallel(files: &[String], delim: &[u8], eol: u8, out: &mut impl Write) -> io::Result<()> {
     let mut readers: Vec<Option<Box<dyn BufRead>>> = Vec::new();
     for f in files {
         readers.push(Some(open_reader(f)?));
@@ -157,20 +171,20 @@ fn paste_parallel(files: &[String], delim: &[u8], out: &mut impl Write) -> io::R
                 row.push(delim[(idx - 1) % delim.len()]);
             }
             if let Some(r) = slot.as_mut() {
-                let mut line = String::new();
-                match r.read_line(&mut line) {
+                let mut line = Vec::new();
+                match r.read_until(eol, &mut line) {
                     Ok(0) => {
                         *slot = None;
                     }
                     Ok(_) => {
                         any = true;
-                        if line.ends_with('\n') {
+                        if line.last() == Some(&eol) {
                             line.pop();
-                            if line.ends_with('\r') {
+                            if eol == b'\n' && line.last() == Some(&b'\r') {
                                 line.pop();
                             }
                         }
-                        row.extend_from_slice(line.as_bytes());
+                        row.extend_from_slice(&line);
                     }
                     Err(e) => return Err(e),
                 }
@@ -179,7 +193,7 @@ fn paste_parallel(files: &[String], delim: &[u8], out: &mut impl Write) -> io::R
         if !any {
             break;
         }
-        row.push(b'\n');
+        row.push(eol);
         out.write_all(&row)?;
     }
     out.flush()
@@ -215,7 +229,7 @@ mod tests {
     fn paste_serial_joins_lines_with_delimiter() {
         let f = scratch_file("serial", "a\nb\nc\n");
         let mut out = Vec::new();
-        paste_serial(f.to_str().unwrap(), b",", &mut out).unwrap();
+        paste_serial(f.to_str().unwrap(), b",", b'\n', &mut out).unwrap();
         assert_eq!(out, b"a,b,c\n");
         let _ = std::fs::remove_file(&f);
     }
@@ -224,7 +238,7 @@ mod tests {
     fn paste_serial_empty_file_prints_blank_line() {
         let f = scratch_file("serial_empty", "");
         let mut out = Vec::new();
-        paste_serial(f.to_str().unwrap(), b",", &mut out).unwrap();
+        paste_serial(f.to_str().unwrap(), b",", b'\n', &mut out).unwrap();
         assert_eq!(out, b"\n");
         let _ = std::fs::remove_file(&f);
     }
@@ -236,7 +250,7 @@ mod tests {
             std::process::id()
         ));
         let mut out = Vec::new();
-        let err = paste_serial(missing.to_str().unwrap(), b",", &mut out).unwrap_err();
+        let err = paste_serial(missing.to_str().unwrap(), b",", b'\n', &mut out).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
     }
 
@@ -251,6 +265,7 @@ mod tests {
                 f2.to_str().unwrap().to_string(),
             ],
             b"\t",
+            b'\n',
             &mut out,
         )
         .unwrap();
@@ -270,6 +285,7 @@ mod tests {
                 f2.to_str().unwrap().to_string(),
             ],
             b"\t",
+            b'\n',
             &mut out,
         )
         .unwrap();
@@ -291,6 +307,7 @@ mod tests {
                 f3.to_str().unwrap().to_string(),
             ],
             b",;",
+            b'\n',
             &mut out,
         )
         .unwrap();
@@ -298,5 +315,14 @@ mod tests {
         let _ = std::fs::remove_file(&f1);
         let _ = std::fs::remove_file(&f2);
         let _ = std::fs::remove_file(&f3);
+    }
+
+    #[test]
+    fn paste_serial_zero_terminated() {
+        let f = scratch_file("serial_zt", "a\0b\0c\0");
+        let mut out = Vec::new();
+        paste_serial(f.to_str().unwrap(), b",", b'\0', &mut out).unwrap();
+        assert_eq!(out, b"a,b,c\0");
+        let _ = std::fs::remove_file(&f);
     }
 }
