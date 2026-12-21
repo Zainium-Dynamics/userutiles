@@ -15,6 +15,7 @@ pub fn run() -> i32 {
     let ui = Ui::new("comm");
     let mut suppress = [false; 3];
     let mut zero = false;
+    let mut total = false;
     let mut files: Vec<String> = Vec::new();
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
@@ -25,6 +26,7 @@ pub fn run() -> i32 {
  -1 suppress column 1 (lines unique to FILE1)\n\
  -2 suppress column 2 (lines unique to FILE2)\n\
  -3 suppress column 3 (lines common)\n\
+ --total output a summary line with the counts\n\
  -z line delimiter is NUL\n"
                 );
                 return 0;
@@ -37,6 +39,7 @@ pub fn run() -> i32 {
             "-2" => suppress[1] = true,
             "-3" => suppress[2] = true,
             "-z" | "--zero-terminated" => zero = true,
+            "--total" => total = true,
             s if s.starts_with('-') && s != "-" => {
                 for c in s.chars().skip(1) {
                     match c {
@@ -75,18 +78,26 @@ pub fn run() -> i32 {
     let mut out = io::stdout().lock();
     let mut i = 0usize;
     let mut j = 0usize;
+    let mut counts = [0usize; 3];
     while i < a.len() || j < b.len() {
         if j >= b.len() || (i < a.len() && a[i] < b[j]) {
             emit(&mut out, &a[i], 0, &suppress);
+            counts[0] += 1;
             i += 1;
         } else if i >= a.len() || a[i] > b[j] {
             emit(&mut out, &b[j], 1, &suppress);
+            counts[1] += 1;
             j += 1;
         } else {
             emit(&mut out, &a[i], 2, &suppress);
+            counts[2] += 1;
             i += 1;
             j += 1;
         }
+    }
+    if total {
+        // GNU prints all three counts (even for suppressed columns) plus a label
+        let _ = writeln!(out, "{}\t{}\t{}\ttotal", counts[0], counts[1], counts[2]);
     }
     0
 }
