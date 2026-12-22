@@ -20,19 +20,30 @@ pub fn run() -> i32 {
     let mut crown = false;
     let mut tagged = false;
     let mut split_only = false;
+    let mut prefix: Option<String> = None;
     let mut files: Vec<String> = Vec::new();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
-                print!("Usage: fmt [-w WIDTH] [FILE]...\nReformat each paragraph to WIDTH columns (default 75).\n -w, --width=WIDTH maximum line width\n -c, --crown-margin preserve first two lines indent\n -t, --tagged-paragraph indentation of first line different\n -s, --split-only split long lines, do not refill\n");
+                print!("Usage: fmt [-w WIDTH] [FILE]...\nReformat each paragraph to WIDTH columns (default 75).\n -w, --width=WIDTH maximum line width\n -c, --crown-margin preserve first two lines indent\n -t, --tagged-paragraph indentation of first line different\n -s, --split-only split long lines, do not refill\n -p, --prefix=STR reformat only lines beginning with STR\n");
                 return 0;
             }
             "--version" => {
                 println!("fmt (user_utils) 0.1.0");
                 return 0;
             }
+            "-p" | "--prefix" => {
+                i += 1;
+                let Some(arg) = args.get(i) else {
+                    ui.err("option requires an argument -- 'p'");
+                    return 1;
+                };
+                prefix = Some(arg.clone());
+            }
+            s if s.starts_with("-p") && s.len() > 2 => prefix = Some(s[2..].to_string()),
+            s if s.starts_with("--prefix=") => prefix = Some(s["--prefix=".len()..].to_string()),
             "-w" | "--width" => {
                 i += 1;
                 match args.get(i).and_then(|s| s.parse::<usize>().ok()) {
@@ -80,7 +91,7 @@ pub fn run() -> i32 {
                 }
             }
         };
-        if let Err(e) = format_stream(reader, &mut out, width, split_only) {
+        if let Err(e) = format_stream(reader, &mut out, width, split_only, prefix.as_deref()) {
             if e.kind() != io::ErrorKind::BrokenPipe {
                 ui.err(&format!("{e}"));
                 status = 1;
@@ -98,18 +109,30 @@ fn format_stream(
     out: &mut impl Write,
     width: usize,
     split_only: bool,
+    prefix: Option<&str>,
 ) -> io::Result<()> {
     let mut para: Vec<String> = Vec::new();
     for line in reader.lines() {
         let line = line?;
-        if line.trim().is_empty() {
-            flush_para(&mut para, out, width, split_only)?;
-            writeln!(out)?;
-        } else {
-            para.push(line);
+        match prefix {
+            // -p: lines without the prefix pass through untouched and break
+            // the current paragraph; prefixed lines are reflowed (prefix stripped).
+            Some(p) if !line.starts_with(p) => {
+                flush_para(&mut para, out, width, split_only, prefix)?;
+                writeln!(out, "{line}")?;
+            }
+            Some(p) => para.push(line[p.len()..].to_string()),
+            None => {
+                if line.trim().is_empty() {
+                    flush_para(&mut para, out, width, split_only, prefix)?;
+                    writeln!(out)?;
+                } else {
+                    para.push(line);
+                }
+            }
         }
     }
-    flush_para(&mut para, out, width, split_only)
+    flush_para(&mut para, out, width, split_only, prefix)
 }
 
 /// Reformat and write the buffered paragraph `para` to `out`, then clear
@@ -121,17 +144,20 @@ fn flush_para(
     out: &mut dyn Write,
     width: usize,
     split_only: bool,
+    prefix: Option<&str>,
 ) -> io::Result<()> {
     if para.is_empty() {
         return Ok(());
     }
+    let pfx = prefix.unwrap_or("");
+    let avail = width.saturating_sub(pfx.chars().count()).max(1);
     if split_only {
         for line in para.drain(..) {
-            if line.chars().count() <= width {
-                writeln!(out, "{line}")?;
+            if line.chars().count() <= avail {
+                writeln!(out, "{pfx}{line}")?;
             } else {
-                for wrapped in wrap_words(line.split_whitespace(), width) {
-                    writeln!(out, "{wrapped}")?;
+                for wrapped in wrap_words(line.split_whitespace(), avail) {
+                    writeln!(out, "{pfx}{wrapped}")?;
                 }
             }
         }
@@ -141,8 +167,8 @@ fn flush_para(
                 .map(|s| s.to_string())
                 .collect::<Vec<_>>()
         });
-        for wrapped in wrap_words(words, width) {
-            writeln!(out, "{wrapped}")?;
+        for wrapped in wrap_words(words, avail) {
+            writeln!(out, "{pfx}{wrapped}")?;
         }
     }
     Ok(())
@@ -185,7 +211,7 @@ mod tests {
     fn flush(words: &[&str], width: usize, split_only: bool) -> String {
         let mut para: Vec<String> = words.iter().map(|s| s.to_string()).collect();
         let mut out = Vec::new();
-        flush_para(&mut para, &mut out, width, split_only).unwrap();
+        flush_para(&mut para, &mut out, width, split_only, None).unwrap();
         String::from_utf8(out).unwrap()
     }
 
@@ -223,7 +249,7 @@ mod tests {
         let input = "hello world\n\nsecond para\n";
         let reader: Box<dyn BufRead> = Box::new(BufReader::new(input.as_bytes()));
         let mut out = Vec::new();
-        format_stream(reader, &mut out, 75, false).unwrap();
+        format_stream(reader, &mut out, 75, false, None).unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "hello world\n\nsecond para\n"
@@ -231,10 +257,29 @@ mod tests {
     }
 
     #[test]
+    fn format_stream_prefix_only_reflows_prefixed_lines() {
+        let input = "> one two three four
+> five
+plain line kept as-is
+";
+        let reader: Box<dyn BufRead> = Box::new(BufReader::new(input.as_bytes()));
+        let mut out = Vec::new();
+        format_stream(reader, &mut out, 12, false, Some("> ")).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "> one two
+> three four
+> five
+plain line kept as-is
+"
+        );
+    }
+
+    #[test]
     fn format_stream_empty_input_produces_no_output() {
         let reader: Box<dyn BufRead> = Box::new(BufReader::new("".as_bytes()));
         let mut out = Vec::new();
-        format_stream(reader, &mut out, 75, false).unwrap();
+        format_stream(reader, &mut out, 75, false, None).unwrap();
         assert!(out.is_empty());
     }
 }

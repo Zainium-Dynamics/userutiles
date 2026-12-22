@@ -19,6 +19,7 @@ pub fn run() -> i32 {
     let mut field1 = 1usize;
     let mut field2 = 1usize;
     let mut delim = None::<char>;
+    let mut zero = false;
     let mut files: Vec<String> = Vec::new();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -33,6 +34,7 @@ pub fn run() -> i32 {
  -2 FIELD join on this FIELD of file 2\n\
  -t CHAR use CHAR as input and output field separator\n\
  -j FIELD equivalent to '-1 FIELD -2 FIELD'\n\
+ -z, --zero-terminated line delimiter is NUL, not newline\n\
  Both files should be sorted on the join field.\n"
                 );
                 return 0;
@@ -73,6 +75,7 @@ pub fn run() -> i32 {
                 i += 1;
                 delim = args.get(i).and_then(|s| s.chars().next());
             }
+            "-z" | "--zero-terminated" => zero = true,
             s if s.starts_with("-1") && s.len() > 2 => {
                 let Some(f) = parse_field(&s[2..]) else {
                     ui.err(&format!("invalid field number '{}'", &s[2..]));
@@ -100,14 +103,15 @@ pub fn run() -> i32 {
         return 1;
     }
 
-    let a = match read_file(&files[0]) {
+    let eol = if zero { b'\0' } else { b'\n' };
+    let a = match read_file(&files[0], eol) {
         Ok(v) => v,
         Err(e) => {
             ui.err(&format!("{}: {e}", files[0]));
             return 1;
         }
     };
-    let b = match read_file(&files[1]) {
+    let b = match read_file(&files[1], eol) {
         Ok(v) => v,
         Err(e) => {
             ui.err(&format!("{}: {e}", files[1]));
@@ -132,7 +136,8 @@ pub fn run() -> i32 {
                 } else {
                     parts.join(" ")
                 };
-                let _ = writeln!(out, "{joined}");
+                let _ = write!(out, "{joined}");
+                let _ = out.write_all(&[eol]);
             }
         }
     }
@@ -150,13 +155,28 @@ fn parse_field(s: &str) -> Option<usize> {
 }
 
 /// Read `path` into a `Vec` of lines; `"-"` reads from stdin.
-fn read_file(path: &str) -> io::Result<Vec<String>> {
-    let reader: Box<dyn BufRead> = if path == "-" {
+fn read_file(path: &str, eol: u8) -> io::Result<Vec<String>> {
+    let mut reader: Box<dyn BufRead> = if path == "-" {
         Box::new(BufReader::new(io::stdin()))
     } else {
         Box::new(BufReader::new(File::open(path)?))
     };
-    reader.lines().collect()
+    let mut lines = Vec::new();
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        if reader.read_until(eol, &mut buf)? == 0 {
+            break;
+        }
+        if buf.last() == Some(&eol) {
+            buf.pop();
+            if eol == b'\n' && buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+        }
+        lines.push(String::from_utf8_lossy(&buf).into_owned());
+    }
+    Ok(lines)
 }
 
 /// Split `line` into fields: by `delim` if given, else on runs of
@@ -236,7 +256,7 @@ mod tests {
     #[test]
     fn read_file_missing_path_errors() {
         let missing = format!("/nonexistent_user_join_test_{}", std::process::id());
-        assert!(read_file(&missing).is_err());
+        assert!(read_file(&missing, b'\n').is_err());
     }
 
     #[test]
@@ -245,8 +265,19 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("a.txt");
         std::fs::write(&path, "one\ntwo\nthree\n").unwrap();
-        let lines = read_file(path.to_str().unwrap()).unwrap();
+        let lines = read_file(path.to_str().unwrap(), b'\n').unwrap();
         assert_eq!(lines, vec!["one", "two", "three"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_file_zero_terminated_splits_on_nul() {
+        let dir = std::env::temp_dir().join(format!("user_join_zt_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("z.txt");
+        std::fs::write(&path, "one\0two\0").unwrap();
+        let lines = read_file(path.to_str().unwrap(), b'\0').unwrap();
+        assert_eq!(lines, vec!["one", "two"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

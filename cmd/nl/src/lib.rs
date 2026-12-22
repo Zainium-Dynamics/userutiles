@@ -4,6 +4,23 @@ use std::io::{self, BufRead, BufReader, Write};
 
 use usercore::Ui;
 
+/// Line-number format: `ln` left-justified, `rn` right-justified (default),
+/// `rz` right-justified with leading zeros.
+#[derive(Clone, Copy)]
+enum NumFmt {
+    Ln,
+    Rn,
+    Rz,
+}
+
+fn fmt_num(num: i64, width: usize, f: NumFmt) -> String {
+    match f {
+        NumFmt::Ln => format!("{num:<width$}"),
+        NumFmt::Rn => format!("{num:>width$}"),
+        NumFmt::Rz => format!("{num:0width$}"),
+    }
+}
+
 /// Entry point for the `nl` utility. Parses `std::env::args()` as
 /// `[OPTION]... [FILE]...` (reading stdin if none are given) and writes
 /// each FILE to stdout with line numbers added to non-empty lines.
@@ -16,6 +33,7 @@ pub fn run() -> i32 {
     let mut sep = "\t".to_string();
     let mut start = 1i64;
     let mut incr = 1i64;
+    let mut numfmt = NumFmt::Rn;
     let mut files: Vec<String> = Vec::new();
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
@@ -29,6 +47,18 @@ pub fn run() -> i32 {
             }
             "-ba" => body_num = true,
             "-bt" => body_num = true,
+            s if (s.starts_with("-n") && s.len() > 2) || s.starts_with("--number-format=") => {
+                let v = s.strip_prefix("--number-format=").unwrap_or(&s[2..]);
+                numfmt = match v {
+                    "ln" => NumFmt::Ln,
+                    "rn" => NumFmt::Rn,
+                    "rz" => NumFmt::Rz,
+                    _ => {
+                        ui.err(&format!("invalid line numbering format: '{v}'"));
+                        return 1;
+                    }
+                };
+            }
             s if s.starts_with("-w") => match s[2..].parse::<usize>() {
                 Ok(n) if n > 0 => width = n,
                 _ => {
@@ -82,7 +112,7 @@ pub fn run() -> i32 {
                 return 1;
             }
         };
-        if let Err(e) = number_lines(&lines, body_num, width, &sep, start, incr, &mut out) {
+        if let Err(e) = number_lines(&lines, body_num, width, &sep, start, incr, numfmt, &mut out) {
             if e.kind() != io::ErrorKind::BrokenPipe {
                 ui.err(&format!("{e}"));
                 return 1;
@@ -106,6 +136,7 @@ fn number_lines(
     sep: &str,
     start: i64,
     incr: i64,
+    numfmt: NumFmt,
     out: &mut impl Write,
 ) -> io::Result<()> {
     let mut num = start;
@@ -117,7 +148,7 @@ fn number_lines(
                 writeln!(out)?;
             }
         } else {
-            writeln!(out, "{num:>width$}{sep}{line}", width = width)?;
+            writeln!(out, "{}{sep}{line}", fmt_num(num, width, numfmt))?;
             num += incr;
         }
     }
@@ -131,7 +162,7 @@ mod tests {
     fn run_numbering(lines: &[&str], body_num: bool, width: usize, sep: &str) -> String {
         let owned: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
         let mut out = Vec::new();
-        number_lines(&owned, body_num, width, sep, 1, 1, &mut out).unwrap();
+        number_lines(&owned, body_num, width, sep, 1, 1, NumFmt::Rn, &mut out).unwrap();
         String::from_utf8(out).unwrap()
     }
 
@@ -163,15 +194,23 @@ mod tests {
     fn custom_start_and_increment() {
         let owned: Vec<String> = vec!["x".into(), "y".into()];
         let mut out = Vec::new();
-        number_lines(&owned, true, 3, ": ", 10, 5, &mut out).unwrap();
+        number_lines(&owned, true, 3, ": ", 10, 5, NumFmt::Rn, &mut out).unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), " 10: x\n 15: y\n");
+    }
+
+    #[test]
+    fn number_format_rz_zero_pads_and_ln_left_justifies() {
+        assert_eq!(fmt_num(7, 4, NumFmt::Rz), "0007");
+        assert_eq!(fmt_num(7, 4, NumFmt::Rn), "   7");
+        assert_eq!(fmt_num(7, 4, NumFmt::Ln), "7   ");
+        assert_eq!(fmt_num(-7, 4, NumFmt::Rz), "-007");
     }
 
     #[test]
     fn negative_increment_counts_down() {
         let owned: Vec<String> = vec!["x".into(), "y".into(), "z".into()];
         let mut out = Vec::new();
-        number_lines(&owned, true, 2, "\t", 3, -1, &mut out).unwrap();
+        number_lines(&owned, true, 2, "\t", 3, -1, NumFmt::Rn, &mut out).unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), " 3\tx\n 2\ty\n 1\tz\n");
     }
 }
